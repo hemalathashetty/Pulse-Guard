@@ -1,0 +1,178 @@
+version: '3.8'
+
+services:
+  postgres:
+    image: postgres:15-alpine
+    container_name: pulseguard-db
+    environment:
+      POSTGRES_DB: pulseguard
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d pulseguard"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    networks:
+      - pulseguard-net
+
+  redis:
+    image: redis:7-alpine
+    container_name: pulseguard-redis
+    ports:
+      - "6379:6379"
+    command: redis-server --appendonly yes
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    networks:
+      - pulseguard-net
+
+  service-a:
+    build:
+      context: ./services
+    container_name: pulseguard-service-a
+    environment:
+      - SERVICE_NAME=service-a
+      - DOWNSTREAM_URL=http://service-b:8000
+      - REDIS_URL=redis://redis:6379/0
+      - PORT=8000
+      - PYTHONUNBUFFERED=1
+    ports:
+      - "8001:8000"
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      - pulseguard-net
+
+  service-b:
+    build:
+      context: ./services
+    container_name: pulseguard-service-b
+    environment:
+      - SERVICE_NAME=service-b
+      - DOWNSTREAM_URL=http://service-c:8000
+      - REDIS_URL=redis://redis:6379/0
+      - PORT=8000
+      - PYTHONUNBUFFERED=1
+    ports:
+      - "8002:8000"
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      - pulseguard-net
+
+  service-c:
+    build:
+      context: ./services
+    container_name: pulseguard-service-c
+    environment:
+      - SERVICE_NAME=service-c
+      - DOWNSTREAM_URL=
+      - REDIS_URL=redis://redis:6379/0
+      - PORT=8000
+      - PYTHONUNBUFFERED=1
+    ports:
+      - "8003:8000"
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      - pulseguard-net
+
+  control-plane:
+    build:
+      context: ./control_plane
+    container_name: pulseguard-control-plane
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://postgres:postgres@postgres:5432/pulseguard
+      - REDIS_URL=redis://redis:6379/0
+      - PORT=8000
+      - PYTHONUNBUFFERED=1
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - pulseguard-net
+
+  load-generator:
+    build:
+      context: ./load_generator
+    container_name: pulseguard-load-generator
+    environment:
+      - TARGET_URL=http://service-a:8000/request
+      - REDIS_URL=redis://redis:6379/0
+      - PYTHONUNBUFFERED=1
+    depends_on:
+      - service-a
+    networks:
+      - pulseguard-net
+
+  prometheus:
+    image: prom/prometheus:v2.45.0
+    container_name: pulseguard-prometheus
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--web.external-url=/prometheus/'
+    ports:
+      - "9090:9090"
+    networks:
+      - pulseguard-net
+
+  grafana:
+    image: grafana/grafana:10.0.3
+    container_name: pulseguard-grafana
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning
+    environment:
+      - GF_SECURITY_ADMIN_PASSWORD=admin
+      - GF_USERS_ALLOW_SIGN_UP=false
+      - GF_SERVER_ROOT_URL=%(protocol)s://%(domain)s:%(http_port)s/grafana/
+      - GF_SERVER_SERVE_FROM_SUB_PATH=true
+      - GF_SECURITY_ALLOW_EMBEDDING=true
+    ports:
+      - "3001:3000"
+    depends_on:
+      - prometheus
+    networks:
+      - pulseguard-net
+
+  frontend:
+    build:
+      context: ./frontend
+    container_name: pulseguard-frontend
+    ports:
+      - "5174:5173"
+    environment:
+      - VITE_API_URL=http://localhost:8000
+    networks:
+      - pulseguard-net
+
+  gateway:
+    image: nginx:alpine
+    container_name: pulseguard-gateway
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf
+    ports:
+      - "8080:80"
+    depends_on:
+      - frontend
+      - control-plane
+    networks:
+      - pulseguard-net
+
+networks:
+  pulseguard-net:
+    driver: bridge

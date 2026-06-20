@@ -1,0 +1,2 @@
+httpx>=0.24.1
+redis[hiredis]>=4.6.0
